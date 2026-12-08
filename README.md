@@ -21,14 +21,33 @@ Rendered with `flowfx-preview` at the preset defaults.
 
 ## Building
 
-Needs CMake 3.24+ and a C++23 compiler. glm and stb are fetched by CMake.
+Needs CMake 3.24+ and a C++23 compiler. glm, stb, GLFW and Dear ImGui are
+fetched by CMake.
 
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build
     ctest --test-dir build
+
+On Linux the playground needs the X11 and OpenGL development packages, e.g. on
+Ubuntu:
+
+    sudo apt install libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev
+
+Pass `-DFLOWFX_BUILD_PLAYGROUND=OFF` to skip the playground on headless machines.
 
 ## Preview
 
     ./build/flowfx-preview --effect thick-coolant-fog --out fog.png
     ./build/flowfx-preview --contact-sheet --out sheet_
     ./build/flowfx-preview --help
+
+## Playground
+
+    ./build/flowfx-playground
+
+![Playground](docs/images/playground.png)
+
+Pick a preset and play with the wind, humidity, temperature and the look of
+the smoke while it runs. Drag in the viewport to orbit, scroll to zoom. The
+smoke is drawn by the CPU preview renderer, so lower the resolution if it gets
+slow.
