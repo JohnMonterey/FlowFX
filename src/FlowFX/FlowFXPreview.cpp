@@ -3,7 +3,10 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <thread>
+#include <vector>
 
 namespace FlowFX
 {
@@ -127,140 +130,165 @@ namespace FlowFX
 		// ---- Billboards, back to front ---------------------------------
 		// Already sorted by the RenderView; premultiplied over:
 		//     dst = src.rgb + dst * (1 - src.a)
-		for (const BillboardInstance& billboard : view.Billboards()) {
-			const glm::vec3 center = glm::vec3(billboard.positionRadius);
-			const float radius = billboard.positionRadius.w;
-			const glm::vec3 toCenter = center - camera.position;
-			const float viewDepth = glm::dot(toCenter, forward);
-			// Skip parcels behind or too close to the camera.
-			if (viewDepth <= radius * 0.5f + 0.05f) {
-				continue;
-			}
+		// Each band of rows draws every billboard, clipped to its rows, so bands
+		// can run on separate threads and still composite in the same order.
+		auto drawBand = [&](const int rowBegin, const int rowEnd) {
+			for (const BillboardInstance& billboard : view.Billboards()) {
+				const glm::vec3 center = glm::vec3(billboard.positionRadius);
+				const float radius = billboard.positionRadius.w;
+				const glm::vec3 toCenter = center - camera.position;
+				const float viewDepth = glm::dot(toCenter, forward);
+				// Skip parcels behind or too close to the camera.
+				if (viewDepth <= radius * 0.5f + 0.05f) {
+					continue;
+				}
 
-			// Treat the projected sphere as a circle; the error is sub-pixel at these sizes.
-			const float halfHeightAtDepth = tanHalfFov * viewDepth;
-			const float pixelsPerMetre = static_cast<float>(image.height) * 0.5f / halfHeightAtDepth;
-			const float screenRadius = radius * pixelsPerMetre;
-			if (screenRadius < 0.35f) {
-				continue;
-			}
+				// Treat the projected sphere as a circle; the error is sub-pixel at these sizes.
+				const float halfHeightAtDepth = tanHalfFov * viewDepth;
+				const float pixelsPerMetre = static_cast<float>(image.height) * 0.5f / halfHeightAtDepth;
+				const float screenRadius = radius * pixelsPerMetre;
+				if (screenRadius < 0.35f) {
+					continue;
+				}
 
-			const float centerX = (glm::dot(toCenter, right) / (halfHeightAtDepth * aspect) * 0.5f + 0.5f)
-				* static_cast<float>(image.width);
-			const float centerY = (0.5f - glm::dot(toCenter, up) / halfHeightAtDepth * 0.5f)
-				* static_cast<float>(image.height);
+				const float centerX = (glm::dot(toCenter, right) / (halfHeightAtDepth * aspect) * 0.5f + 0.5f)
+					* static_cast<float>(image.width);
+				const float centerY = (0.5f - glm::dot(toCenter, up) / halfHeightAtDepth * 0.5f)
+					* static_cast<float>(image.height);
 
-			// Grounded parcels are squashed along world up, projected to screen space.
-			const float flatten = glm::clamp(billboard.params.y, 0.05f, 1.0f);
-			const glm::vec3 worldUp = camera.up;
-			const glm::vec2 screenUp = glm::vec2(glm::dot(worldUp, right), -glm::dot(worldUp, up));
-			const float screenUpLength = glm::length(screenUp);
-			const glm::vec2 squashAxis = screenUpLength > 1e-4f ? screenUp / screenUpLength : glm::vec2(0.0f, -1.0f);
+				// Grounded parcels are squashed along world up, projected to screen space.
+				const float flatten = glm::clamp(billboard.params.y, 0.05f, 1.0f);
+				const glm::vec3 worldUp = camera.up;
+				const glm::vec2 screenUp = glm::vec2(glm::dot(worldUp, right), -glm::dot(worldUp, up));
+				const float screenUpLength = glm::length(screenUp);
+				const glm::vec2 squashAxis = screenUpLength > 1e-4f ? screenUp / screenUpLength : glm::vec2(0.0f, -1.0f);
 
-			const float centerAlpha = glm::clamp(billboard.scatter.a, 0.0f, 0.9999f);
-			if (centerAlpha <= 0.0f) {
-				continue;
-			}
-			// Back out centre optical depth so the profile is applied linearly.
-			const float centerOpticalDepth = -std::log(1.0f - centerAlpha);
-			// Un-premultiply; shadowing and occlusion are applied per pixel below.
-			const glm::vec3 directRadiance = glm::vec3(billboard.scatter) / std::max(centerAlpha, 1e-6f);
-			const glm::vec3 ambientRadiance = glm::vec3(billboard.ambient) / std::max(centerAlpha, 1e-6f);
-			const float diffusion = billboard.ambient.w;
+				const float centerAlpha = glm::clamp(billboard.scatter.a, 0.0f, 0.9999f);
+				if (centerAlpha <= 0.0f) {
+					continue;
+				}
+				// Back out centre optical depth so the profile is applied linearly.
+				const float centerOpticalDepth = -std::log(1.0f - centerAlpha);
+				// Un-premultiply; shadowing and occlusion are applied per pixel below.
+				const glm::vec3 directRadiance = glm::vec3(billboard.scatter) / std::max(centerAlpha, 1e-6f);
+				const glm::vec3 ambientRadiance = glm::vec3(billboard.ambient) / std::max(centerAlpha, 1e-6f);
+				const float diffusion = billboard.ambient.w;
 
-			// Erosion can push the edge past the rim, so widen the footprint to match.
-			const float footprint = screenRadius * (1.0f + std::max(settings.silhouetteErosion, 0.0f));
-			const int minX = std::max(static_cast<int>(std::floor(centerX - footprint)), 0);
-			const int maxX = std::min(static_cast<int>(std::ceil(centerX + footprint)), static_cast<int>(image.width) - 1);
-			const int minY = std::max(static_cast<int>(std::floor(centerY - footprint)), 0);
-			const int maxY = std::min(static_cast<int>(std::ceil(centerY + footprint)), static_cast<int>(image.height) - 1);
+				// Erosion can push the edge past the rim, so widen the footprint to match.
+				const float footprint = screenRadius * (1.0f + std::max(settings.silhouetteErosion, 0.0f));
+				const int minX = std::max(static_cast<int>(std::floor(centerX - footprint)), 0);
+				const int maxX = std::min(static_cast<int>(std::ceil(centerX + footprint)), static_cast<int>(image.width) - 1);
+				const int minY = std::max(static_cast<int>(std::floor(centerY - footprint)), rowBegin);
+				const int maxY = std::min(static_cast<int>(std::ceil(centerY + footprint)), rowEnd - 1);
 
-			for (int y = minY; y <= maxY; ++y) {
-				for (int x = minX; x <= maxX; ++x) {
-					glm::vec2 offset(static_cast<float>(x) + 0.5f - centerX, static_cast<float>(y) + 0.5f - centerY);
-					if (flatten < 1.0f) {
-						const float along = glm::dot(offset, squashAxis);
-						offset += squashAxis * (along * (1.0f / flatten - 1.0f));
-					}
-					float u = glm::length(offset) / screenRadius;
-					if (u >= 1.0f + settings.silhouetteErosion) {
-						continue;
-					}
-
-					// World position for this pixel: billboard plane offset pushed
-					// toward the parcel's mid-depth. Used for noise and lighting.
-					const glm::vec2 planeOffset = glm::vec2(
-						static_cast<float>(x) + 0.5f - centerX,
-						static_cast<float>(y) + 0.5f - centerY) / pixelsPerMetre;
-					const glm::vec3 worldSample = center
-						+ right * planeOffset.x - up * planeOffset.y
-						- forward * (radius * 0.5f * SphericalChordProfile(u));
-
-					// Positive detail means more smoke: wider silhouette, higher density.
-					float detailNoise = 0.0f;
-					if (settings.densityDetailStrength > 0.0f || settings.silhouetteErosion > 0.0f) {
-						const float featureSize = std::max(settings.densityFeatureSize * radius * 2.0f, 1e-3f);
-						const glm::vec3 noisePosition = worldSample / featureSize
-							+ glm::vec3(settings.densityDetailTime * 0.15f);
-						const int octaves = std::max(settings.densityDetailOctaves, 1);
-						detailNoise = settings.billowDensityDetail
-							? BillowNoise(noisePosition, 0x5C0FFEE1u, octaves)
-							: FractalNoise(noisePosition, 0x5C0FFEE1u, octaves);
-					}
-
-					if (settings.silhouetteErosion > 0.0f) {
-						u *= 1.0f - settings.silhouetteErosion * detailNoise * 1.5f;
-					}
-					if (u >= 1.0f) {
-						continue;
-					}
-
-					const float chord = SphericalChordProfile(u);
-					float opticalDepth = centerOpticalDepth * chord;
-
-					if (settings.densityDetailStrength > 0.0f) {
-						opticalDepth *= glm::clamp(1.0f + settings.densityDetailStrength * detailNoise * 1.6f, 0.0f, 2.5f);
-					}
-
-					// Soft particles: fade out near solid geometry.
-					const size_t index = static_cast<size_t>(y) * image.width + x;
-					const float fadeRange = std::max(radius * settings.softFadeScale, 1e-4f);
-					const float depthDelta = sceneDepth[index] - viewDepth;
-					if (depthDelta < fadeRange) {
-						if (depthDelta <= 0.0f) {
+				for (int y = minY; y <= maxY; ++y) {
+					for (int x = minX; x <= maxX; ++x) {
+						glm::vec2 offset(static_cast<float>(x) + 0.5f - centerX, static_cast<float>(y) + 0.5f - centerY);
+						if (flatten < 1.0f) {
+							const float along = glm::dot(offset, squashAxis);
+							offset += squashAxis * (along * (1.0f / flatten - 1.0f));
+						}
+						float u = glm::length(offset) / screenRadius;
+						if (u >= 1.0f + settings.silhouetteErosion) {
 							continue;
 						}
-						opticalDepth *= glm::clamp(depthDelta / fadeRange, 0.0f, 1.0f);
-					}
 
-					const float alpha = 1.0f - std::exp(-opticalDepth);
-					if (alpha <= 1e-4f) {
-						continue;
-					}
+						// World position for this pixel: billboard plane offset pushed
+						// toward the parcel's mid-depth. Used for noise and lighting.
+						const glm::vec2 planeOffset = glm::vec2(
+							static_cast<float>(x) + 0.5f - centerX,
+							static_cast<float>(y) + 0.5f - centerY) / pixelsPerMetre;
+						const glm::vec3 worldSample = center
+							+ right * planeOffset.x - up * planeOffset.y
+							- forward * (radius * 0.5f * SphericalChordProfile(u));
 
-					// Per-pixel lighting from world position, so overlapping parcels
-					// agree. Two texture fetches on the GPU.
-					float shadowOpticalDepth = 0.0f;
-					if (!view.Shadows().IsEmpty()) {
-						shadowOpticalDepth = view.Shadows().SampleOpticalDepth(worldSample);
-					}
-					// Diffuse light decays at `diffusion` times the extinction rate
-					// (about 0.06 for white fog), which keeps fog interiors from going black.
-					const float directShadow = std::exp(-shadowOpticalDepth);
-					const float diffuseShadow = std::exp(-shadowOpticalDepth * diffusion);
-					// Optional crowding-field AO, floored at 0.55 since the field is coarse.
-					float ambientOcclusion = 1.0f;
-					if (occlusion && !occlusion->IsEmpty() && settings.crowdingOcclusion > 0.0f) {
-						const float volumeFraction = occlusion->SampleVolumeFraction(worldSample);
-						ambientOcclusion = glm::mix(1.0f, std::max(1.0f - volumeFraction, 0.55f),
-							glm::clamp(settings.crowdingOcclusion, 0.0f, 1.0f));
-					}
-					const glm::vec3 radiance = directRadiance * directShadow
-						+ ambientRadiance * (diffuseShadow * ambientOcclusion);
+						// Positive detail means more smoke: wider silhouette, higher density.
+						float detailNoise = 0.0f;
+						if (settings.densityDetailStrength > 0.0f || settings.silhouetteErosion > 0.0f) {
+							const float featureSize = std::max(settings.densityFeatureSize * radius * 2.0f, 1e-3f);
+							const glm::vec3 noisePosition = worldSample / featureSize
+								+ glm::vec3(settings.densityDetailTime * 0.15f);
+							const int octaves = std::max(settings.densityDetailOctaves, 1);
+							detailNoise = settings.billowDensityDetail
+								? BillowNoise(noisePosition, 0x5C0FFEE1u, octaves)
+								: FractalNoise(noisePosition, 0x5C0FFEE1u, octaves);
+						}
 
-					image.pixels[index] = radiance * alpha + image.pixels[index] * (1.0f - alpha);
+						if (settings.silhouetteErosion > 0.0f) {
+							u *= 1.0f - settings.silhouetteErosion * detailNoise * 1.5f;
+						}
+						if (u >= 1.0f) {
+							continue;
+						}
+
+						const float chord = SphericalChordProfile(u);
+						float opticalDepth = centerOpticalDepth * chord;
+
+						if (settings.densityDetailStrength > 0.0f) {
+							opticalDepth *= glm::clamp(1.0f + settings.densityDetailStrength * detailNoise * 1.6f, 0.0f, 2.5f);
+						}
+
+						// Soft particles: fade out near solid geometry.
+						const size_t index = static_cast<size_t>(y) * image.width + x;
+						const float fadeRange = std::max(radius * settings.softFadeScale, 1e-4f);
+						const float depthDelta = sceneDepth[index] - viewDepth;
+						if (depthDelta < fadeRange) {
+							if (depthDelta <= 0.0f) {
+								continue;
+							}
+							opticalDepth *= glm::clamp(depthDelta / fadeRange, 0.0f, 1.0f);
+						}
+
+						const float alpha = 1.0f - std::exp(-opticalDepth);
+						if (alpha <= 1e-4f) {
+							continue;
+						}
+
+						// Per-pixel lighting from world position, so overlapping parcels
+						// agree. Two texture fetches on the GPU.
+						float shadowOpticalDepth = 0.0f;
+						if (!view.Shadows().IsEmpty()) {
+							shadowOpticalDepth = view.Shadows().SampleOpticalDepth(worldSample);
+						}
+						// Diffuse light decays at `diffusion` times the extinction rate
+						// (about 0.06 for white fog), which keeps fog interiors from going black.
+						const float directShadow = std::exp(-shadowOpticalDepth);
+						const float diffuseShadow = std::exp(-shadowOpticalDepth * diffusion);
+						// Optional crowding-field AO, floored at 0.55 since the field is coarse.
+						float ambientOcclusion = 1.0f;
+						if (occlusion && !occlusion->IsEmpty() && settings.crowdingOcclusion > 0.0f) {
+							const float volumeFraction = occlusion->SampleVolumeFraction(worldSample);
+							ambientOcclusion = glm::mix(1.0f, std::max(1.0f - volumeFraction, 0.55f),
+								glm::clamp(settings.crowdingOcclusion, 0.0f, 1.0f));
+						}
+						const glm::vec3 radiance = directRadiance * directShadow
+							+ ambientRadiance * (diffuseShadow * ambientOcclusion);
+
+						image.pixels[index] = radiance * alpha + image.pixels[index] * (1.0f - alpha);
+					}
 				}
 			}
+		};
+
+		// Smoke usually covers only part of the frame, so hand out thin bands
+		// as threads free up rather than one large band per thread.
+		const int height = static_cast<int>(image.height);
+		const int bandHeight = 8;
+		std::atomic<int> nextBand{0};
+		auto worker = [&] {
+			for (int rowBegin = nextBand.fetch_add(bandHeight); rowBegin < height;
+				rowBegin = nextBand.fetch_add(bandHeight)) {
+				drawBand(rowBegin, std::min(rowBegin + bandHeight, height));
+			}
+		};
+		const unsigned threadCount = std::max(std::thread::hardware_concurrency(), 1u);
+		std::vector<std::thread> threads;
+		for (unsigned i = 1; i < threadCount; ++i) {
+			threads.emplace_back(worker);
+		}
+		worker();
+		for (std::thread& thread : threads) {
+			thread.join();
 		}
 
 		return image;
